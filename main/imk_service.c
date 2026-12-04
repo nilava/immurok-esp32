@@ -363,9 +363,77 @@ void imk_service_scan_dump(uint32_t seconds, bool active) {
   ESP_LOGW(TAG, "---- end of scan ----");
 }
 
+// Outbound retry queue. A notification can be refused when the controller's
+// buffers are full — typically when the sensor is touched while a command is
+// in flight. Dropping it silently leaves the app waiting out its 5s timeout
+// for a command the device already executed, so hold refused frames and retry
+// them. Mirrors the fix in immurok firmware 1.9.0.
+#define TXQ_SLOTS     6
+#define TXQ_FRAME_MAX 72    // largest frame we emit is 64B (keystore read)
+#define TXQ_RETRY_MS  2500  // give up after this long, as upstream does
+
+typedef struct {
+  uint8_t   data[TXQ_FRAME_MAX];
+  uint8_t   len;
+  TickType_t queued;
+} tx_frame_t;
+
+static tx_frame_t s_txq[TXQ_SLOTS];
+static uint8_t s_txq_head, s_txq_count;
+static bool s_congested;
+
+// Hand one frame to the stack. True if the controller accepted it.
+static bool tx_try(const uint8_t *data, size_t len) {
+  return esp_ble_gatts_send_indicate(s_gatts_if, s_conn_id, h_resp_val,
+                                     len, (uint8_t *)data, false) == ESP_OK;
+}
+
+static void tx_enqueue(const uint8_t *data, size_t len) {
+  if (len > TXQ_FRAME_MAX) {
+    ESP_LOGE(TAG, "tx frame too long to queue (%u B) — dropped", (unsigned)len);
+    return;
+  }
+  if (s_txq_count == TXQ_SLOTS) {
+    // Queue full: drop the oldest. It has waited longest and the app has most
+    // likely already timed out on it.
+    ESP_LOGW(TAG, "tx queue full — dropping oldest frame");
+    s_txq_head = (s_txq_head + 1) % TXQ_SLOTS;
+    s_txq_count--;
+  }
+  tx_frame_t *f = &s_txq[(s_txq_head + s_txq_count) % TXQ_SLOTS];
+  memcpy(f->data, data, len);
+  f->len = (uint8_t)len;
+  f->queued = xTaskGetTickCount();
+  s_txq_count++;
+}
+
 void imk_service_respond(const uint8_t *data, size_t len) {
   if (!s_connected || !s_notify_enabled || s_gatts_if == ESP_GATT_IF_NONE) return;
-  esp_ble_gatts_send_indicate(s_gatts_if, s_conn_id, h_resp_val, len, (uint8_t *)data, false);
+  // Queue behind anything already waiting, so replies keep their order.
+  if (s_txq_count > 0 || s_congested || !tx_try(data, len)) {
+    ESP_LOGD(TAG, "tx deferred (%u B, %u queued)", (unsigned)len, s_txq_count);
+    tx_enqueue(data, len);
+  }
+}
+
+void imk_service_tx_tick(void) {
+  if (s_txq_count == 0) return;
+  if (!s_connected || !s_notify_enabled || s_gatts_if == ESP_GATT_IF_NONE) {
+    s_txq_head = s_txq_count = 0;  // link gone; the app will retry its command
+    return;
+  }
+  while (s_txq_count > 0) {
+    tx_frame_t *f = &s_txq[s_txq_head];
+    if ((xTaskGetTickCount() - f->queued) > pdMS_TO_TICKS(TXQ_RETRY_MS)) {
+      ESP_LOGW(TAG, "tx frame expired after %d ms — dropped", TXQ_RETRY_MS);
+      s_txq_head = (s_txq_head + 1) % TXQ_SLOTS;
+      s_txq_count--;
+      continue;
+    }
+    if (s_congested || !tx_try(f->data, f->len)) return;  // still blocked
+    s_txq_head = (s_txq_head + 1) % TXQ_SLOTS;
+    s_txq_count--;
+  }
 }
 
 bool imk_service_conn_params(uint16_t *interval, uint16_t *latency, uint16_t *timeout) {
@@ -497,6 +565,8 @@ static void gatts_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
     case ESP_GATTS_DISCONNECT_EVT:
       s_connected = false;
       s_notify_enabled = false;
+      s_txq_head = s_txq_count = 0;  // nothing queued survives the link
+      s_congested = false;
       esp_timer_stop(s_conn_param_timer);
       imk_proto_on_disconnect();
       s_ll_interval = s_ll_latency = s_ll_timeout = 0;
@@ -512,6 +582,13 @@ static void gatts_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
                param->disconnect.reason,
                s_switch_pending ? " (whitelist: switch target)" : "");
       esp_ble_gap_start_advertising(&adv_params);
+      break;
+    case ESP_GATTS_CONGEST_EVT:
+      // The controller tells us when its buffers fill and when they drain.
+      // While congested every send would be refused, so don't even try.
+      s_congested = param->congest.congested;
+      ESP_LOGD(TAG, "tx %s", s_congested ? "congested" : "clear");
+      if (!s_congested) imk_service_tx_tick();  // drain as soon as it clears
       break;
     case ESP_GATTS_WRITE_EVT:
       if (param->write.handle == h_cmd_val) {

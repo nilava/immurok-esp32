@@ -76,6 +76,9 @@ static pair_stage_t s_pair_stage;
 static bool s_pairing_pending;  // any stage active (main loop routes touches)
 static volatile bool s_enroll_requested;
 static uint16_t s_enroll_slot;
+// Set when the pending enrollment was reached through the fingerprint gate,
+// i.e. the user verified an existing finger and is still pressing it.
+static bool s_enroll_gated;
 
 // Fingerprint gate: sensitive ops (enroll-with-existing-prints, auth/test) first
 // require verifying an already-enrolled finger. Reply WAIT_FP, wait for a touch
@@ -274,6 +277,7 @@ void imk_proto_handle(const uint8_t *pkt, size_t len) {
       ESP_LOGI(TAG, "GATE_CANCEL");
       s_gate = GATE_NONE;
       s_enroll_requested = false;
+      s_enroll_gated = false;
       send1(ST_OK);
       break;
     }
@@ -339,6 +343,7 @@ void imk_proto_handle(const uint8_t *pkt, size_t len) {
 
     case CMD_ENROLL_CANCEL: {
       s_enroll_requested = false;
+      s_enroll_gated = false;
       send1(ST_OK);
       break;
     }
@@ -539,6 +544,11 @@ void imk_proto_run_enrollment(void) {
   // Let the ENROLL_START [0x10][0x00] reply be delivered before the first
   // [0x11] progress notification, so the app doesn't read progress as the reply.
   vTaskDelay(pdMS_TO_TICKS(200));
+  if (s_enroll_gated) {
+    s_enroll_gated = false;
+    enroll_progress(0x03, 0, 2);  // lifted — the handoff screen ends here
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
   ESP_LOGI(TAG, "running enrollment into slot %u", s_enroll_slot);
   bool ok = fingerprint_enroll_stream(s_enroll_slot, enroll_progress);
   ESP_LOGI(TAG, "enroll %s; count=%d bitmap=0x%02x",
@@ -598,6 +608,13 @@ void imk_proto_gate_on_touch(bool matched, uint16_t page_id) {
       send1(ST_GATE_OK);                 // fingerprint approved
       vTaskDelay(pdMS_TO_TICKS(150));
       send1(ST_OK);                      // gated ENROLL_START result: started
+      // The verifying finger is still on the sensor. Prompt a lift now and
+      // again once it is off (immurok 1.8.9 behaviour): app 1.6.12+ uses the
+      // pair to drive its "verified — switch fingers" screen. Without it the
+      // user presses the same finger back, which the duplicate check below
+      // now rejects outright.
+      enroll_progress(0x03, 0, 2);       // lift finger
+      s_enroll_gated = true;
       s_enroll_slot = s_gate_page;
       s_enroll_requested = true;         // main loop runs the capture
       break;

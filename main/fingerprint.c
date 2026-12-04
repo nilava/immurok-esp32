@@ -511,6 +511,31 @@ bool fingerprint_enroll(uint16_t slot, void (*prompt)(const char *msg)) {
   return true;
 }
 
+// Is the print currently in CharBuffer1 already enrolled somewhere other than
+// `exclude`? Re-enrolling a slot with its own finger is legitimate, so a hit on
+// `exclude` itself doesn't count. Used to stop one finger occupying two slots —
+// which on this firmware would make a touch ambiguous between authenticating
+// and switching hosts, since the host-switch finger is just another slot.
+static bool buffer_duplicates_other_slot(uint16_t exclude, uint16_t *hit) {
+  uint8_t params[] = {0x01, (SLOT_START >> 8) & 0xff, SLOT_START & 0xff,
+                      ((SLOT_END - SLOT_START + 1) >> 8) & 0xff,
+                      (SLOT_END - SLOT_START + 1) & 0xff};
+  uint8_t confirm = 0xff;
+  uint8_t data[4];
+  size_t len = sizeof(data);
+  bool ok = fp_command(CMD_SEARCH, params, sizeof(params), &confirm, data, &len, 2000);
+  if (!ok || confirm != 0x00 || len < 4) return false;  // 0x09 = not found, or
+                                                        // a malformed reply:
+                                                        // never block on doubt
+  uint16_t page = ((uint16_t)data[0] << 8) | data[1];
+  uint16_t score = ((uint16_t)data[2] << 8) | data[3];
+  s_match_tick = xTaskGetTickCount();  // the module lights its own green
+  if (score < MATCH_MIN_SCORE || page == exclude) return false;
+  ESP_LOGW(TAG, "enroll: finger already enrolled at page %u (score %u)", page, score);
+  if (hit) *hit = page;
+  return true;
+}
+
 bool fingerprint_enroll_stream(uint16_t slot,
                                void (*progress)(uint8_t status, uint8_t captured, uint8_t total)) {
   const uint8_t TOTAL = 2;  // ZW101 RegModel merges CharBuffer1 + CharBuffer2
@@ -527,7 +552,7 @@ bool fingerprint_enroll_stream(uint16_t slot,
     while (!fingerprint_present()) {
       if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(15000)) {
         ESP_LOGW(TAG, "enroll: timed out waiting for finger");
-        if (progress) progress(0xFF, i - 1, TOTAL);
+        if (progress) progress(0xFF, FP_ENROLL_FAIL_GENERIC, TOTAL);
         fingerprint_led_state(FP_LED_ENROLL_FAIL);
         return false;
       }
@@ -540,7 +565,12 @@ bool fingerprint_enroll_stream(uint16_t slot,
     ESP_LOGI(TAG, "enroll: finger detected, capturing to buffer %u", i);
     if (!capture_to_buffer(i, 6000)) {
       ESP_LOGW(TAG, "enroll: capture %u failed", i);
-      if (progress) progress(0xFF, i - 1, TOTAL);
+      if (progress) progress(0xFF, FP_ENROLL_FAIL_GENERIC, TOTAL);
+      return false;
+    }
+    if (i == 1 && buffer_duplicates_other_slot(slot, NULL)) {
+      if (progress) progress(0xFF, FP_ENROLL_FAIL_DUPLICATE, TOTAL);
+      fingerprint_led_state(FP_LED_ENROLL_FAIL);
       return false;
     }
     if (progress) progress(0x01, i, TOTAL);  // captured
@@ -555,14 +585,14 @@ bool fingerprint_enroll_stream(uint16_t slot,
   bool rm = fp_command(CMD_REG_MODEL, NULL, 0, &confirm, NULL, NULL, 1500);
   ESP_LOGI(TAG, "enroll RegModel: ok=%d confirm=0x%02x", rm, confirm);
   if (!rm || confirm != 0x00) {
-    if (progress) progress(0xFF, TOTAL, TOTAL);
+    if (progress) progress(0xFF, FP_ENROLL_FAIL_GENERIC, TOTAL);
     return false;
   }
   uint8_t params[] = {0x01, (uint8_t)(slot >> 8), (uint8_t)(slot & 0xff)};
   bool st = fp_command(CMD_STORE, params, sizeof(params), &confirm, NULL, NULL, 1500);
   ESP_LOGI(TAG, "enroll Store page %u: ok=%d confirm=0x%02x", slot, st, confirm);
   if (!st || confirm != 0x00) {
-    if (progress) progress(0xFF, TOTAL, TOTAL);
+    if (progress) progress(0xFF, FP_ENROLL_FAIL_GENERIC, TOTAL);
     return false;
   }
   // Trust but verify: this sensor has ACKed stores that didn't persist. Probe
@@ -577,7 +607,7 @@ bool fingerprint_enroll_stream(uint16_t slot,
              slot, loaded ? "ok" : "MISSING", confirm);
     if (loaded) break;
     if (attempt == 1) {
-      if (progress) progress(0xFF, TOTAL, TOTAL);
+      if (progress) progress(0xFF, FP_ENROLL_FAIL_GENERIC, TOTAL);
       return false;
     }
     ESP_LOGW(TAG, "store did not persist; retrying Store");
@@ -585,7 +615,7 @@ bool fingerprint_enroll_stream(uint16_t slot,
     confirm = 0xff;
     if (!fp_command(CMD_STORE, params, sizeof(params), &confirm, NULL, NULL, 1500) ||
         confirm != 0x00) {
-      if (progress) progress(0xFF, TOTAL, TOTAL);
+      if (progress) progress(0xFF, FP_ENROLL_FAIL_GENERIC, TOTAL);
       return false;
     }
   }

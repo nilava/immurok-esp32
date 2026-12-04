@@ -28,6 +28,12 @@ bool fingerprint_enroll(uint16_t slot, void (*prompt)(const char *msg));
 // Streaming enrollment for the immurok protocol. Calls progress() with immurok
 // EnrollEvent status codes as it captures: 0x00 waiting, 0x01 captured,
 // 0x02 processing, 0x03 lift finger, 0x04 complete, 0x06 overlap, 0xFF failed.
+// Failure reasons, carried in the `captured` field of a 0xFF progress frame.
+// immurok firmware 1.8.9+ wire contract; app 1.6.12+ renders DUPLICATE as
+// "this finger is already enrolled", anything else as a generic failure.
+#define FP_ENROLL_FAIL_GENERIC   0
+#define FP_ENROLL_FAIL_DUPLICATE 1
+
 bool fingerprint_enroll_stream(uint16_t slot,
                                void (*progress)(uint8_t status, uint8_t captured, uint8_t total));
 

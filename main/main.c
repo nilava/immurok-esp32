@@ -90,6 +90,7 @@ void app_main(void) {
       fingerprint_led_idle();
       continue;
     }
+    imk_service_tx_tick();  // retry responses the BLE controller refused
     imk_proto_gate_tick();  // expire a stale fingerprint gate (25s)
     fingerprint_led_tick();  // dark the ring after a long idle stretch
     if (fingerprint_present()) {
