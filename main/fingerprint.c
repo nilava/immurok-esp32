@@ -102,8 +102,30 @@ static bool fp_command_locked(uint8_t instruction, const uint8_t *data, size_t d
     if (expected > sizeof(buf) || ack_len < 3) return false;
     if (pos < expected) continue;
     if (buf[6] != PID_ACK) return false;
-    if (confirm) *confirm = buf[9];
     size_t payload = ack_len - 3;  // exclude confirm byte + 2 checksum bytes
+
+    // Reject a reply that belongs to an earlier command. A late ack that the
+    // pre-send drain missed is a well-formed 0xEF01 frame, so resyncing to the
+    // header locks onto it just as happily as onto ours — and every later
+    // command then reads one reply behind, permanently. Seen in the field as
+    // Search answering confirm=0x00 with no payload, after which LoadChar
+    // "succeeded" on empty slots and matching stopped working entirely.
+    // Every command here has a fixed reply size, so a payload of the wrong
+    // length is not ours: drop that frame and keep waiting for one that is.
+    // An error ack legitimately carries no data (Search answers 0x09 "not
+    // found" with just the confirm byte), so only a SUCCESS ack is required to
+    // be the full size. Anything longer than asked for is never ours.
+    size_t want = (resp && resp_len) ? *resp_len : 0;
+    bool plausible = (payload == want) || (payload < want && buf[9] != 0x00);
+    if (!plausible) {
+      ESP_LOGW(TAG, "stale ack for cmd 0x%02x (%u payload bytes, wanted %u, confirm 0x%02x) — discarding",
+               instruction, (unsigned)payload, (unsigned)want, buf[9]);
+      memmove(buf, buf + expected, pos - expected);
+      pos -= expected;
+      continue;
+    }
+
+    if (confirm) *confirm = buf[9];
     if (resp && resp_len) {
       size_t copy = payload < *resp_len ? payload : *resp_len;
       memcpy(resp, buf + 10, copy);
@@ -111,6 +133,9 @@ static bool fp_command_locked(uint8_t instruction, const uint8_t *data, size_t d
     }
     return true;
   }
+  // Timed out. Anything still in flight would land on the NEXT command and
+  // desync it, so clear the pipe before giving up.
+  uart_flush_input(FP_UART);
   return false;
 }
 
