@@ -662,18 +662,28 @@ uint8_t fingerprint_index_bitmap(void) {
   // mean "no prints enrolled", which is what decides whether a fingerprint
   // gate is required. A desynced UART returning 0 would silently drop that
   // requirement. Retry, then fall back to the last value actually read.
-  for (int attempt = 0; attempt < 2; attempt++) {
+  for (int attempt = 0; attempt < 3; attempt++) {
     uint8_t page = 0;
     uint8_t confirm = 0xff;
     uint8_t table[32];
     size_t len = sizeof(table);
     if (fp_command(CMD_READ_INDEX, &page, 1, &confirm, table, &len, 1000) &&
         confirm == 0x00 && len >= 1) {
+      // An empty index table while templates exist is not a reading. For a
+      // short window after power-on this sensor answers ReadIndexTable with a
+      // success confirm and an all-zero table, before its index is populated
+      // — so a failed read is not the only way to get a bogus zero here.
+      if (table[0] == 0 && cached_count > 0) {
+        ESP_LOGW(TAG, "index table empty but %d template(s) exist — retrying",
+                 cached_count);
+        vTaskDelay(pdMS_TO_TICKS(150));
+        continue;
+      }
       s_index_cache = table[0];
       s_index_valid = true;
       return s_index_cache;
     }
-    vTaskDelay(pdMS_TO_TICKS(120));  // let the UART drain, then try once more
+    vTaskDelay(pdMS_TO_TICKS(150));  // let the UART drain, then try again
   }
   ESP_LOGW(TAG, "ReadIndexTable failed; falling back to cached bitmap 0x%02x%s",
            s_index_cache, s_index_valid ? "" : " (never read successfully)");
