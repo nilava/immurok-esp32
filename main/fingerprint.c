@@ -394,13 +394,26 @@ int fingerprint_count(void) {
     if (fp_command(CMD_TEMPLATE_NUM, NULL, 0, &confirm, data, &len, 1000) &&
         confirm == 0x00 && len >= 2) {
       ESP_LOGI(TAG, "TemplateNum raw: %02x %02x", data[0], data[1]);
-      cached_count = ((int)data[0] << 8) | data[1];
+      int n = ((int)data[0] << 8) | data[1];
+      // A desynced UART can hand back another command's payload here (seen:
+      // 0x4600 = 17920, which was the index table). The sensor cannot hold
+      // more than SLOT_END+1 templates, so anything above that is not a count.
+      if (n < 0 || n > SLOT_END + 1) {
+        ESP_LOGW(TAG, "TemplateNum out of range (%d) — treating as desync", n);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        continue;
+      }
+      cached_count = n;
       return cached_count;
     }
     vTaskDelay(pdMS_TO_TICKS(120));
   }
   return -1;
 }
+
+// Last successfully read index bitmap, and whether any read has succeeded.
+static uint8_t s_index_cache;
+static bool s_index_valid;
 
 int fingerprint_cached_count(void) {
   return cached_count;
@@ -644,16 +657,30 @@ uint8_t fingerprint_index_bitmap(void) {
   // ReadIndexTable (0x1F) page 0 returns 32 bytes; each bit marks an enrolled
   // template slot. Return the first byte = slots 0..7 (immurok uses an 8-slot
   // bitmap in GET_STATUS / FP_LIST).
-  uint8_t page = 0;
-  uint8_t confirm = 0xff;
-  uint8_t table[32];
-  size_t len = sizeof(table);
-  if (fp_command(CMD_READ_INDEX, &page, 1, &confirm, table, &len, 1000) &&
-      confirm == 0x00 && len >= 1) {
-    return table[0];
+  //
+  // This must never report a failed read as 0: callers use a zero bitmap to
+  // mean "no prints enrolled", which is what decides whether a fingerprint
+  // gate is required. A desynced UART returning 0 would silently drop that
+  // requirement. Retry, then fall back to the last value actually read.
+  for (int attempt = 0; attempt < 2; attempt++) {
+    uint8_t page = 0;
+    uint8_t confirm = 0xff;
+    uint8_t table[32];
+    size_t len = sizeof(table);
+    if (fp_command(CMD_READ_INDEX, &page, 1, &confirm, table, &len, 1000) &&
+        confirm == 0x00 && len >= 1) {
+      s_index_cache = table[0];
+      s_index_valid = true;
+      return s_index_cache;
+    }
+    vTaskDelay(pdMS_TO_TICKS(120));  // let the UART drain, then try once more
   }
-  return 0;
+  ESP_LOGW(TAG, "ReadIndexTable failed; falling back to cached bitmap 0x%02x%s",
+           s_index_cache, s_index_valid ? "" : " (never read successfully)");
+  return s_index_cache;
 }
+
+bool fingerprint_index_known(void) { return s_index_valid; }
 
 bool fingerprint_delete(uint16_t slot) {
   uint8_t params[] = {(slot >> 8) & 0xff, slot & 0xff, 0x00, 0x01};

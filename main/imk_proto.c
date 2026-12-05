@@ -129,7 +129,25 @@ static void send1(uint8_t b0) { send_raw(&b0, 1); }
 // locking enrolment, deletion and the whole vault permanently. Excluding it
 // also recovers a device already left in that state.
 #define FP_SWITCH_APP_SLOT 5
+
+// Are there prints on this device at all? Asked before every gate decision,
+// so it must fail safe. The sensor's index table is read over a UART that can
+// desync under BLE load; a failed read looks exactly like an empty sensor, and
+// treating it as empty would drop the verification requirement from enrolment
+// and from AUTH_REQUEST. When the index has never been read successfully,
+// trust the template count instead and assume prints exist.
+static bool prints_enrolled(void) {
+  uint8_t bitmap = fingerprint_index_bitmap();
+  if (!fingerprint_index_known()) {
+    int n = fingerprint_cached_count();
+    ESP_LOGW(TAG, "index table unreadable; assuming prints exist (count=%d)", n);
+    return n != 0;  // -1 (count unknown too) also keeps the gate armed
+  }
+  return (bitmap >> 1) != 0;
+}
+
 static bool gate_needed(void) {
+  if (!fingerprint_index_known()) return prints_enrolled();
   uint8_t auth = (uint8_t)((fingerprint_index_bitmap() >> 1) & ~(1u << FP_SWITCH_APP_SLOT));
   return auth != 0;
 }
@@ -234,7 +252,7 @@ void imk_proto_handle(const uint8_t *pkt, size_t len) {
         send2(CMD_PAIR_INIT, ST_NEEDS_RESET);
       } else if (imk_crypto_free_slot() < 0) {
         send2(CMD_PAIR_INIT, ST_NEEDS_RESET);  // both slots taken
-      } else if (imk_crypto_any_paired() && (fingerprint_index_bitmap() >> 1) != 0) {
+      } else if (imk_crypto_any_paired() && prints_enrolled()) {
         // Second host: prove you're the owner (enrolled finger), then confirm.
         s_pair_stage = PAIR_WAIT_MATCH;
         s_pairing_pending = true;
@@ -326,7 +344,7 @@ void imk_proto_handle(const uint8_t *pkt, size_t len) {
       // Gate on app-visible slots (index bitmap >> 1), not the raw template
       // count: a ghost template at the unusable page 0 inflates the count but
       // can never pass the gate, which would deadlock enrollment.
-      if ((fingerprint_index_bitmap() >> 1) != 0) {
+      if (prints_enrolled()) {
         // Existing prints: require verifying an enrolled finger first.
         gate_arm(GATE_ENROLL, page);
         send1(ST_WAIT_FP);  // responses are status-first (no cmd echo)

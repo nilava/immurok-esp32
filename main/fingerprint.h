@@ -44,6 +44,10 @@ bool fingerprint_delete_all(void);
 int fingerprint_count(void);
 int fingerprint_cached_count(void);  // last known count, no UART access
 uint8_t fingerprint_index_bitmap(void);  // bit i set = slot i enrolled (slots 0..7)
+// False until the index table has been read successfully at least once. A
+// bitmap obtained while this is false is a guess, not a reading, so it must
+// not be used to decide that no prints are enrolled.
+bool fingerprint_index_known(void);
 const char *fingerprint_slot_probe(void);  // "01..3..." map of loadable slots 0..7
 
 // Ring LED language (mirrors the states the app documents):
